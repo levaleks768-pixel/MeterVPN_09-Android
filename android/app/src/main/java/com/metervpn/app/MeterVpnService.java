@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
 
 import hev.htproxy.TProxyService;
 
@@ -79,10 +80,18 @@ public class MeterVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            wanted = false; gen++;
-            exec.execute(() -> { teardown(); Bus.set(Bus.OFF, null); });
-            stopForeground(true);
-            stopSelf();
+            // Не уничтожаем foreground-service до завершения остановки native TUN/tun2socks.
+            // Иначе Android вызывает onDestroy(), пока ресурсы ещё используются рабочим потоком.
+            wanted = false;
+            gen++;
+            submit(() -> {
+                teardown();
+                Bus.set(Bus.OFF, null);
+                main.post(() -> {
+                    stopForeground(true);
+                    stopSelf(startId);
+                });
+            });
             return START_NOT_STICKY;
         }
         // START, либо перезапуск системой (Always-on VPN) без намерения
@@ -97,7 +106,7 @@ public class MeterVpnService extends VpnService {
         wanted = true;
         final int myGen = ++gen;
         if (!Bus.CONNECTING.equals(Bus.state)) Bus.begin();
-        exec.execute(() -> doStart(s, myGen));
+        submit(() -> doStart(s, myGen));
         return START_STICKY;
     }
 
@@ -135,7 +144,7 @@ public class MeterVpnService extends VpnService {
         final int myGen = gen;
         Thread w = new Thread(() -> {
             try { x.process.waitFor(); } catch (InterruptedException e) { return; }
-            exec.execute(() -> { if (xray == x && wanted && myGen == gen) reconnect(myGen); });
+            submit(() -> { if (xray == x && wanted && myGen == gen) reconnect(myGen); });
         }, "xray-watch");
         w.setDaemon(true);
         w.start();
@@ -241,7 +250,7 @@ public class MeterVpnService extends VpnService {
             @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
                 final int myGen = gen;
-                exec.execute(() -> {
+                submit(() -> {
                     if (!wanted || myGen != gen) return;
                     boolean changed = (lastNet != null && !lastNet.equals(n)) || (lastNet == null && needRestart);
                     lastNet = n;
@@ -252,10 +261,19 @@ public class MeterVpnService extends VpnService {
                 });
             }
             @Override public void onLost(Network n) {
-                exec.execute(() -> { if (n.equals(lastNet)) { lastNet = null; needRestart = true; } });
+                submit(() -> { if (n.equals(lastNet)) { lastNet = null; needRestart = true; } });
             }
         };
         try { cm.registerDefaultNetworkCallback(netCb); } catch (Exception e) { netCb = null; }
+    }
+
+    /** Добавляет работу в последовательную очередь службы; безопасно при гонке с onDestroy(). */
+    private void submit(Runnable task) {
+        try {
+            exec.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            // Служба уже уничтожается. onDestroy() отвечает за финальную очистку.
+        }
     }
 
     private void teardown() {
@@ -273,17 +291,29 @@ public class MeterVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
-        wanted = false; gen++;
-        exec.execute(() -> { teardown(); Bus.set(Bus.OFF, "revoked"); });
-        stopForeground(true);
+        wanted = false;
+        gen++;
+        submit(() -> {
+            teardown();
+            Bus.set(Bus.OFF, "revoked");
+            main.post(() -> {
+                stopForeground(true);
+                stopSelf();
+            });
+        });
         super.onRevoke();
     }
 
     @Override
     public void onDestroy() {
-        wanted = false; gen++;
+        wanted = false;
+        gen++;
         final boolean was = !Bus.OFF.equals(Bus.state);
-        exec.execute(() -> { teardown(); if (was) Bus.set(Bus.OFF, null); });
+        // shutdown() запрещает новые задачи, но даёт уже поставленной очистке завершиться.
+        submit(() -> {
+            teardown();
+            if (was) Bus.set(Bus.OFF, null);
+        });
         exec.shutdown();
         super.onDestroy();
     }
